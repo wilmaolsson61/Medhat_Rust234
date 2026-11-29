@@ -1,7 +1,11 @@
-name: AAAA_Test_Win 11 (Secure ZIP)
+name: AAAA_Test_Win 11 (Externalized)
 
 on:
   workflow_dispatch:
+
+env:
+  # رابط config.zip على Dropbox (يجب أن ينتهي بـ dl=1 ليكون التحميل مباشراً)
+  ZIP_URL: "https://www.dropbox.com/scl/fo/j8ajkjjiilzdjdukz0qrg/APPWZxmxX5FQKhIwJGm7FhE?rlkey=dd0gwuen6fnhq7a4mg45hi4sj&st=bqspyk3c&dl=1"
 
 jobs:
   deployment:
@@ -11,65 +15,70 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # الخطوة 1: تحميل الملف المضغوط المحمي بكلمة مرور
-      - name: Download Secure Config ZIP
+      - name: 1. Download and Extract config.zip
         shell: pwsh
+        env:
+          # كلمة سر اختيارية: إذا لم يوجد Secret بهذا الاسم أو كان فارغاً، يُفكّ الملف بدون كلمة سر
+          ZIP_PASSWORD: ${{ secrets.ZIP_PASSWORD }}
         run: |
-          $zipUrl = "https://www.dropbox.com/scl/fi/t120fc06mhdfct1ejg5h3/config.zip?rlkey=42e7lnhcfh5jib93voqb4w7ge&st=jq8iz8o7&dl=1"
-          $zipPath = "$env:TEMP\config.zip"
-          $extractPath = "$env:TEMP\SecureConfig"
-          
-          Write-Host "Downloading secure ZIP file..." -ForegroundColor Cyan
-          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing -MaximumRedirection 5
-          
-          if (Test-Path $zipPath) {
-              Write-Host "Download successful. File size: $((Get-Item $zipPath).Length) bytes" -ForegroundColor Green
-          } else {
-              throw "Failed to download the ZIP file."
+          $ErrorActionPreference = "Stop"
+
+          $zipPath = Join-Path $env:RUNNER_TEMP "config.zip"
+          $dest    = Join-Path $env:RUNNER_TEMP "config_extracted"
+
+          # --- تحميل الملف ---
+          Write-Host "Downloading config.zip ..." -ForegroundColor Cyan
+          Invoke-WebRequest -Uri $env:ZIP_URL -OutFile $zipPath -UseBasicParsing
+
+          # --- التأكد أن الملف المحمّل zip فعلاً وليس صفحة HTML ---
+          $fs = [System.IO.File]::OpenRead($zipPath)
+          $b1 = $fs.ReadByte(); $b2 = $fs.ReadByte()
+          $fs.Close()
+          if ($b1 -ne 0x50 -or $b2 -ne 0x4B) {
+            throw "The downloaded file is not a valid ZIP. Check the link (it must end with dl=1)."
           }
 
-      # الخطوة 2: فك ضغط الملف باستخدام 7-Zip وكلمة المرور
-      - name: Extract ZIP with Password
-        shell: pwsh
-        run: |
-          $zipPath = "$env:TEMP\config.zip"
-          $extractPath = "$env:TEMP\SecureConfig"
-          $password = "123456"
-          $7zPath = "C:\Program Files\7-Zip\7z.exe"
-          
-          Write-Host "Extracting ZIP file with password..." -ForegroundColor Cyan
-          
-          # استخدام 7-Zip لفك الضغط مع كلمة المرور (-p) وبشكل صامت (-y)
-          & $7zPath x $zipPath "-o$extractPath" -p"$password" -y
-          
-          if ($LASTEXITCODE -eq 0) {
-              Write-Host "Extraction successful!" -ForegroundColor Green
-              Get-ChildItem -Path $extractPath
+          # --- فك الضغط (مع أو بدون كلمة سر) ---
+          if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
+          New-Item -ItemType Directory -Path $dest | Out-Null
+
+          $sevenZip = "C:\Program Files\7-Zip\7z.exe"
+          $sevenZipArgs = @("x", $zipPath, "-o$dest", "-y")
+          if ([string]::IsNullOrEmpty($env:ZIP_PASSWORD)) {
+            Write-Host "No password provided - extracting without password." -ForegroundColor Yellow
           } else {
-              throw "Failed to extract ZIP file. Check password or file integrity."
+            Write-Host "Password provided - extracting with password." -ForegroundColor Yellow
+            $sevenZipArgs += "-p$($env:ZIP_PASSWORD)"
+          }
+          & $sevenZip @sevenZipArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "Extraction failed (wrong password or corrupted zip)."
           }
 
-      # الخطوة 3: تحميل متغيرات البيئة من ملف config.ps1
-      - name: Load Environment Variables
-        shell: pwsh
-        run: |
-          $configScript = "$env:TEMP\SecureConfig\config.ps1"
-          if (Test-Path $configScript) {
-              Write-Host "Loading configuration from config.ps1..." -ForegroundColor Cyan
-              . $configScript
-              Write-Host "Configuration loaded successfully." -ForegroundColor Green
-          } else {
-              throw "config.ps1 not found in the extracted ZIP!"
+          # --- البحث عن الملفين في أي مجلد داخل الـ zip ---
+          $files = @{
+            CONFIG_PS1 = "config.ps1"
+            MAIN_PS1   = "main_script.ps1"
           }
 
-      # الخطوة 4: تشغيل السكريبت الرئيسي الشامل
-      - name: Execute Main Script
+          foreach ($key in $files.Keys) {
+            $name  = $files[$key]
+            $found = Get-ChildItem -Path $dest -Recurse -File -Filter $name | Select-Object -First 1
+            if (-not $found) {
+              Write-Host "Contents of the zip:" -ForegroundColor Red
+              Get-ChildItem -Path $dest -Recurse | ForEach-Object { Write-Host $_.FullName }
+              throw "File '$name' was not found inside config.zip."
+            }
+            Write-Host "Found $name at: $($found.FullName)" -ForegroundColor Green
+            "$key=$($found.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: 2. Execute Config and Main Script
         shell: pwsh
         run: |
-          $mainScript = "$env:TEMP\SecureConfig\main_script.ps1"
-          if (Test-Path $mainScript) {
-              Write-Host "Executing main_script.ps1..." -ForegroundColor Cyan
-              & $mainScript
-          } else {
-              throw "main_script.ps1 not found in the extracted ZIP!"
-          }
+          Write-Host "Loading configuration..." -ForegroundColor Cyan
+          . $env:CONFIG_PS1
+          Write-Host "Configuration loaded." -ForegroundColor Green
+
+          Write-Host "Executing main script..." -ForegroundColor Cyan
+          & $env:MAIN_PS1
