@@ -1,4 +1,4 @@
-name: AA_Test_Win 11
+name: AAAA_Test_Win 11
 on:
   workflow_dispatch:
 
@@ -12,13 +12,76 @@ jobs:
       aa3: "Zxxz4444"
       LINKS_LIST_URL: "https://tinyurl.com/ddaS441581"
       KEY_CHOICE: "1"
+      # "0" = اتصال Direct عبر Tailscale فقط | "1" = Direct + الـ ID العادي معاً
+      RUSTDESK_PUBLIC_ID: "1"
       PYTHONIOENCODING: "utf-8"
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 1. إعداد النظام، المستخدمين، وتغيير دقة الشاشة
+      # 0.5 إخفاء نافذة hosted-compute-agent (إغلاقها بالخطأ يقتل البيئة)
+      - name: Hide GitHub Agent Console
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $HiderPath = 'C:\ProgramData\hide_agent.ps1'
+          @'
+          param([switch]$Show)
+          $src = @"
+          using System;
+          using System.Text;
+          using System.Runtime.InteropServices;
+          public class WinHider {
+              delegate bool EnumProc(IntPtr h, IntPtr l);
+              [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc p, IntPtr l);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+              [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+              [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+              [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int c);
+              // 0 = window not found, 1 = state had to be changed, 2 = already in the wanted state
+              public static int Apply(bool show) {
+                  int result = 0;
+                  EnumWindows(delegate(IntPtr h, IntPtr l) {
+                      StringBuilder t = new StringBuilder(512);
+                      StringBuilder c = new StringBuilder(256);
+                      GetWindowText(h, t, 512);
+                      GetClassName(h, c, 256);
+                      string title = t.ToString();
+                      string cls = c.ToString();
+                      bool isConsole = (cls == "ConsoleWindowClass" || cls == "CASCADIA_HOSTING_WINDOW_CLASS");
+                      bool isAgent = title.IndexOf("hosted-compute-agent", StringComparison.OrdinalIgnoreCase) >= 0;
+                      if (isConsole && isAgent) {
+                          bool vis = IsWindowVisible(h);
+                          if (show && !vis) { ShowWindow(h, 5); result = 1; }
+                          else if (!show && vis) { ShowWindow(h, 0); result = 1; }
+                          else if (result == 0) { result = 2; }
+                      }
+                      return true;
+                  }, IntPtr.Zero);
+                  return result;
+              }
+          }
+          "@
+          Add-Type -TypeDefinition $src
+          if ($Show) { [WinHider]::Apply($true) | Out-Null; exit }
+          # يفحص فوراً ثم كل 100 ثانية. يتوقف بعد 9 فحوصات متتالية وجدها فيها مخفية أصلاً.
+          $hiddenStreak = 0
+          while ($true) {
+              $r = 0
+              try { $r = [WinHider]::Apply($false) } catch {}
+              if ($r -eq 2) { $hiddenStreak++ }
+              elseif ($r -eq 1) { $hiddenStreak = 0 }
+              if ($hiddenStreak -ge 9) { break }
+              Start-Sleep -Seconds 100
+          }
+          '@ | Set-Content -Path $HiderPath -Encoding UTF8
+          Start-Process powershell.exe -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $HiderPath
+          Start-Sleep -Seconds 5
+          Write-Host "Agent console hider started (checks every 100s, stops after 9 consecutive hidden checks)."
+          Write-Host "To show the window again run: powershell -File C:\ProgramData\hide_agent.ps1 -Show"
+
+      # 1. إعداد النظام، المستخدمين، RDP (على شبكة Tailscale فقط)، وتغيير دقة الشاشة
       - name: System, RDP & Display Setup
         continue-on-error: true
         shell: pwsh
@@ -27,7 +90,12 @@ jobs:
           Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0 -Force
           Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name UserAuthentication -Value 0 -Force
           netsh advfirewall firewall set rule group="Remote Desktop" new enable=Yes
-          
+          # قصر RDP على شبكة Tailscale فقط (100.64.0.0/10)
+          try {
+              Get-NetFirewallRule -DisplayGroup "Remote Desktop" -ErrorAction Stop | Set-NetFirewallRule -RemoteAddress '100.64.0.0/10'
+              Write-Host "RDP firewall rules limited to Tailscale range."
+          } catch { Write-Host "::warning::Could not restrict RDP firewall rules: $($_.Exception.Message)" }
+
           $Pass = $env:aa3
           $Secure = ConvertTo-SecureString $Pass -AsPlainText -Force
           Set-LocalUser -Name "runneradmin" -Password $Secure
@@ -72,159 +140,352 @@ jobs:
           $TempDir = Join-Path $env:TEMP 'AppBundle'
           New-Item -Path $TempDir -ItemType Directory -Force | Out-Null
           $BundleZip = Join-Path $env:TEMP 'app_bundle.zip'
-          $LinksText = Invoke-RestMethod -Uri $env:LINKS_LIST_URL
-          $Urls = $LinksText -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match "^http" }
+          # دالة فك ضغط آمنة (Expand-Archive في PowerShell 7 يرفض zip الخاص بـ Dropbox)
+          $HelperPath = Join-Path $env:TEMP 'Expand-Safe.ps1'
+          @'
+          function Expand-Safe([string]$Zip, [string]$Dest) {
+              New-Item -ItemType Directory -Force -Path $Dest | Out-Null
+              $sz = Join-Path $env:ProgramFiles '7-Zip\7z.exe'
+              if (Test-Path $sz) {
+                  & $sz x $Zip "-o$Dest" -y -aoa | Out-Null
+                  if ($LASTEXITCODE -le 1) { return }
+                  Write-Host "7-Zip exit code $LASTEXITCODE, trying .NET fallback..."
+              }
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              $destFull = [IO.Path]::GetFullPath($Dest)
+              $archive = [IO.Compression.ZipFile]::OpenRead($Zip)
+              try {
+                  foreach ($e in $archive.Entries) {
+                      $rel = ($e.FullName -replace '\\', '/').TrimStart('/')
+                      $parts = @($rel.Split('/') | Where-Object { $_ -and $_ -ne '.' -and $_ -ne '..' })
+                      if ($parts.Count -eq 0) { continue }
+                      $target = Join-Path $destFull ($parts -join '\')
+                      if ($rel.EndsWith('/')) { New-Item -ItemType Directory -Force -Path $target | Out-Null; continue }
+                      New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+                      [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $target, $true)
+                  }
+              } finally { $archive.Dispose() }
+          }
+          '@ | Set-Content -Path $HelperPath -Encoding UTF8
+          . $HelperPath
           $Success = $false
+          try {
+              $LinksText = Invoke-RestMethod -Uri $env:LINKS_LIST_URL
+              $Urls = $LinksText -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match "^http" }
+          } catch {
+              Write-Host "::warning::Could not read the links list: $($_.Exception.Message)"
+              $Urls = @()
+          }
           foreach ($Url in $Urls) {
               try {
                   Write-Host "Trying Bundle Link: $Url"
                   Invoke-WebRequest -Uri $Url -OutFile $BundleZip -UseBasicParsing -ErrorAction Stop -TimeoutSec 180
-                  Expand-Archive -Path $BundleZip -DestinationPath $TempDir -Force -ErrorAction Stop
+                  Expand-Safe $BundleZip $TempDir
                   $Success = $true; break
               } catch {
-                  Write-Host "Link failed/corrupted. Moving to next..."
+                  Write-Host "Link failed/corrupted: $($_.Exception.Message). Moving to next..."
                   if (Test-Path $BundleZip) { Remove-Item $BundleZip -Force }
               }
           }
+          if ($Success) {
+              Write-Host "Bundle downloaded and extracted OK."
+              Get-ChildItem -Path $TempDir -Recurse -File | ForEach-Object { Write-Host "  - $($_.Name)" }
+          } else {
+              Write-Host "::warning::App bundle download FAILED on all links. Continuing without it (RustDesk/Tailscale/Dropbox/apps will be skipped)."
+          }
 
-      # 3. تثبيت RustDesk
+      # 3. تثبيت RustDesk من الحزمة (Direct access عبر Tailscale على بورت 21118)
       - name: RustDesk Configuration
         continue-on-error: true
-        shell: python
+        shell: pwsh
         run: |
-          import subprocess, os, time
-          bundle_dir = os.path.join(os.environ['TEMP'], 'AppBundle')
-          try:
-              rust_installer = next((os.path.join(root, f) for root, _, files in os.walk(bundle_dir) for f in files if "rust" in f.lower() and f.endswith(".exe")), None)
-              if rust_installer:
-                  subprocess.run([rust_installer, "--silent-install"], check=True)
-                  time.sleep(15)
-                  rust_exe = r"C:\Program Files\RustDesk\rustdesk.exe"
-                  subprocess.run([rust_exe, "--password", os.environ['aa3']], check=True)
-                  time.sleep(5)
-                  result = subprocess.run([rust_exe, "--get-id"], capture_output=True, text=True, check=True)
-                  print(f"\n{'='*30}\nRUSTDESK LOGIN\nID: {result.stdout.strip()}\nPASS: {os.environ['aa3']}\n{'='*30}\n")
-          except Exception as e:
-              print(f"Error in RustDesk step: {e}")
+          $ErrorActionPreference = 'Stop'
+          "RUSTDESK_OK=0" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "::add-mask::$env:aa3"
+          $BundleDir = Join-Path $env:TEMP 'AppBundle'
+          $Installer = $null
+          if (Test-Path $BundleDir) {
+              $Installer = Get-ChildItem -Path $BundleDir -Filter "*rust*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $Installer) {
+              Write-Host "::warning::RustDesk installer NOT found in the bundle. Skipping RustDesk."
+              exit 0
+          }
+          Write-Host "Installing RustDesk from bundle: $($Installer.Name)"
+          Start-Process $Installer.FullName -ArgumentList '--silent-install' | Out-Null
+          $rd = Join-Path $env:ProgramFiles 'RustDesk\rustdesk.exe'
+          for ($i = 0; $i -lt 48; $i++) {
+              if ((Test-Path $rd) -and (Get-Service RustDesk -ErrorAction SilentlyContinue)) { break }
+              Start-Sleep -Seconds 5
+          }
+          if (-not (Test-Path $rd) -or -not (Get-Service RustDesk -ErrorAction SilentlyContinue)) {
+              throw 'RustDesk executable or service did not appear within four minutes.'
+          }
 
-      # 3.1 سحب ورفع بيانات RustDesk إلى مجلد connect_github
-      - name: Upload RustDesk Info to Dropbox
-        continue-on-error: true
-        shell: python
-        run: |
-          import os, subprocess, json
-          from urllib.request import Request, urlopen
-          from urllib.parse import urlencode
+          function Invoke-RustDeskCli {
+              param([Parameter(Mandatory=$true)][string[]]$Arguments)
+              $start = New-Object System.Diagnostics.ProcessStartInfo
+              $start.FileName = $rd
+              $start.UseShellExecute = $false
+              $start.CreateNoWindow = $true
+              $start.RedirectStandardOutput = $true
+              $start.RedirectStandardError = $true
+              foreach ($argument in $Arguments) { [void]$start.ArgumentList.Add($argument) }
+              $process = New-Object System.Diagnostics.Process
+              $process.StartInfo = $start
+              try {
+                  if (-not $process.Start()) { throw 'RustDesk CLI did not start.' }
+                  $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+                  $stderrTask = $process.StandardError.ReadToEndAsync()
+                  if (-not $process.WaitForExit(20000)) {
+                      $process.Kill($true); $process.WaitForExit()
+                      throw 'RustDesk CLI timed out after 20 seconds.'
+                  }
+                  $stdout = $stdoutTask.GetAwaiter().GetResult()
+                  $stderr = $stderrTask.GetAwaiter().GetResult()
+                  if ($process.ExitCode -ne 0) { throw "RustDesk CLI exited with code $($process.ExitCode)." }
+                  if (($stdout + $stderr) -match 'Installation and administrative privileges required|Settings are disabled|Failed to') {
+                      throw 'RustDesk CLI reported an error; check service readiness and administrator privileges.'
+                  }
+                  return $stdout.Trim()
+              } finally { $process.Dispose() }
+          }
+          function Wait-DirectListener([int]$Seconds = 35) {
+              $deadline = (Get-Date).AddSeconds($Seconds)
+              do {
+                  $listeners = @(Get-NetTCPConnection -LocalPort 21118 -State Listen -ErrorAction SilentlyContinue)
+                  foreach ($listener in $listeners) {
+                      $owner = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
+                      if ($owner.ProcessName -eq 'rustdesk') { return $true }
+                  }
+                  Start-Sleep -Seconds 2
+              } while ((Get-Date) -lt $deadline)
+              return $false
+          }
 
-          run_id = os.environ.get('GITHUB_RUN_ID', '000000')
-          bundle_dir = os.path.join(os.environ['TEMP'], 'AppBundle')
-          api_file = os.path.join(bundle_dir, 'drop_api.txt')
-          
-          print(f"Looking for drop_api.txt at: {api_file}")
-          
-          creds = {}
-          with open(api_file, 'r', encoding='utf-8') as f:
-              for line in f:
-                  if '=' in line:
-                      k, v = line.strip().split('=', 1)
-                      creds[k.strip()] = v.strip()
-                      
-          data = urlencode({'grant_type': 'refresh_token', 'refresh_token': creds['refresh_token'], 'client_id': creds['client_id'], 'client_secret': creds['client_secret']}).encode('utf-8')
-          req = Request('https://api.dropboxapi.com/oauth2/token', data=data, method='POST')
-          with urlopen(req) as response:
-              access_token = json.loads(response.read().decode())['access_token']
+          # إزالة قواعد الجدار الناري العامة وإبقاء قاعدة لشبكة Tailscale فقط
+          Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -match 'RustDesk' } | Disable-NetFirewallRule
+          Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -like '*\RustDesk\rustdesk.exe' } | Get-NetFirewallRule | Where-Object { $_.Direction -eq 'Inbound' } | Disable-NetFirewallRule
+          Get-NetFirewallRule -DisplayName 'RustDesk Tailnet Only' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+          New-NetFirewallRule -DisplayName 'RustDesk Tailnet Only' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 21118 -RemoteAddress '100.64.0.0/10' -Program $rd -Profile Any | Out-Null
 
-          def upload(file_path, dropbox_path):
-              api_arg = json.dumps({"path": dropbox_path, "mode": "overwrite"}).encode('utf-8')
-              with open(file_path, 'rb') as f: file_data = f.read()
-              req = Request('https://content.dropboxapi.com/2/files/upload', data=file_data, method='POST')
-              req.add_header('Authorization', f'Bearer {access_token}')
-              req.add_header('Dropbox-API-Arg', api_arg.decode('utf-8'))
-              req.add_header('Content-Type', 'application/octet-stream')
-              with urlopen(req) as response: print(f"Uploaded {dropbox_path}: {response.status}")
+          $settings = [ordered]@{
+              'stop-service'             = 'N'
+              'approve-mode'             = 'password'
+              'verification-method'      = 'use-permanent-password'
+              'direct-access-port'       = '21118'
+              'direct-server'            = 'Y'
+          }
+          if ($env:RUSTDESK_PUBLIC_ID -eq '1') {
+              Write-Host "RustDesk public ID access: ENABLED (direct + ID)."
+          } else {
+              $settings['custom-rendezvous-server'] = '127.0.0.1'
+              Write-Host "RustDesk public ID access: DISABLED (direct via Tailscale only)."
+          }
+          $ready = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+              Write-Host "RustDesk configuration attempt $attempt/3"
+              try {
+                  if ((Get-Service RustDesk).Status -ne 'Running') { Start-Service RustDesk }
+                  $workerReady = $false
+                  for ($i = 0; $i -lt 20; $i++) {
+                      $worker = Get-CimInstance Win32_Process -Filter "Name='rustdesk.exe'" | Where-Object { $_.CommandLine -match '(?:^|\s)--server(?:\s|$)' }
+                      if ($worker) { $workerReady = $true; break }
+                      Start-Sleep -Seconds 3
+                  }
+                  if (-not $workerReady) { throw 'RustDesk service is running but its --server worker is missing.' }
+                  foreach ($entry in $settings.GetEnumerator()) {
+                      $null = Invoke-RustDeskCli -Arguments @('--option', $entry.Key, $entry.Value)
+                      Start-Sleep -Milliseconds 500
+                      $actual = Invoke-RustDeskCli -Arguments @('--option', $entry.Key)
+                      if ($actual -ne $entry.Value) { throw "RustDesk did not confirm option $($entry.Key)." }
+                      Write-Host "Verified option: $($entry.Key)"
+                  }
+                  $passwordResult = Invoke-RustDeskCli -Arguments @('--password', $env:aa3)
+                  if ($passwordResult -notmatch '(?im)^Done!\s*$') { throw 'RustDesk did not acknowledge the permanent password.' }
+                  $passwordResult = $null
+                  if (-not (Wait-DirectListener 35)) { throw 'Settings were verified but the RustDesk listener has not started.' }
+                  Restart-Service RustDesk -Force
+                  Start-Sleep -Seconds 5
+                  if (-not (Wait-DirectListener 45)) { throw 'RustDesk listener did not return after service restart.' }
+                  foreach ($entry in $settings.GetEnumerator()) {
+                      $actual = Invoke-RustDeskCli -Arguments @('--option', $entry.Key)
+                      if ($actual -ne $entry.Value) { throw "Option $($entry.Key) did not persist after restart." }
+                  }
+                  $ready = $true
+                  break
+              } catch {
+                  Write-Warning $_.Exception.Message
+                  if ($attempt -lt 3) {
+                      Stop-Service RustDesk -Force -ErrorAction SilentlyContinue
+                      Get-Process rustdesk -ErrorAction SilentlyContinue | Stop-Process -Force
+                      Start-Sleep -Seconds 2
+                      Start-Service RustDesk
+                      Start-Sleep -Seconds 5
+                  }
+              }
+          }
+          if (-not $ready) { throw 'RustDesk direct access was not verified (see warnings above).' }
 
-          try:
-              res = subprocess.run([r"C:\Program Files\RustDesk\rustdesk.exe", "--get-id"], capture_output=True, text=True, check=True)
-              fname = f"rustdesk_{run_id}.txt"
-              open(fname, 'w').write(res.stdout.strip())
-              # رفع إلى مجلد connect_github
-              upload(fname, f"/connect_github/{fname}")
-          except Exception as e: print(f"RustDesk upload error: {e}")
+          $rdId = 'unavailable'
+          try { $rdId = Invoke-RustDeskCli -Arguments @('--get-id') } catch { Write-Host "Could not read RustDesk ID (not needed for direct access)." }
+          "RUSTDESK_OK=1" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "RUSTDESK_ID=$rdId" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "RustDesk direct-access listener is ready on port 21118 (Tailscale only)."
 
-      # 4. تثبيت Tailscale
+      # 4. تثبيت Tailscale من الحزمة والاتصال بالمفتاح
       - name: Tailscale Setup
         continue-on-error: true
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          "TAILSCALE_OK=0" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           $ExtractDir = Join-Path $env:TEMP 'AppBundle'
-          $TsInstaller = Get-ChildItem -Path $ExtractDir -Filter "*tailscale*.msi" -Recurse | Select-Object -First 1
-          if ($TsInstaller) { Start-Process msiexec.exe -ArgumentList '/i', $TsInstaller.FullName, '/quiet', '/norestart' -Wait }
-          
-          $KeyFile = Get-ChildItem -Path $ExtractDir -Filter "key$($env:KEY_CHOICE).txt" -Recurse | Select-Object -First 1
-          if ($KeyFile) {
-              $Encoded = (Get-Content $KeyFile.FullName -Raw).Trim()
-              $RealKey = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($Encoded)).Trim()
-              $TsExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
-              Start-Process -FilePath $TsExe -ArgumentList "up --authkey=$RealKey --hostname=RDP-Professional" -Wait
-              $ip = & $TsExe ip -4
-              Write-Host "`n=============================="
-              Write-Host "Tailscale IP: $ip"
-              Write-Host "User: runneradmin"
-              Write-Host "Password: $($env:aa3)"
-              Write-Host "=============================="
+          $TsInstaller = $null; $KeyFile = $null
+          if (Test-Path $ExtractDir) {
+              $TsInstaller = Get-ChildItem -Path $ExtractDir -Filter "*tailscale*.msi" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+              $KeyFile = Get-ChildItem -Path $ExtractDir -Filter "key$($env:KEY_CHOICE).txt" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           }
+          if (-not $TsInstaller) { Write-Host "::warning::Tailscale MSI NOT found in the bundle. Skipping Tailscale."; exit 0 }
+          if (-not $KeyFile) { Write-Host "::warning::key$($env:KEY_CHOICE).txt NOT found in the bundle. Skipping Tailscale."; exit 0 }
 
-      # 4.1 سحب ورفع بيانات Tailscale إلى مجلد connect_github
-      - name: Upload Tailscale Info to Dropbox
+          Write-Host "Installing Tailscale from bundle: $($TsInstaller.Name)"
+          $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$($TsInstaller.FullName)`"", '/quiet', '/norestart' -Wait -PassThru
+          if ($p.ExitCode -notin @(0, 1641, 3010)) { throw "Tailscale MSI install failed with code $($p.ExitCode)" }
+          $ts = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+          for ($i = 0; $i -lt 30; $i++) { if (Test-Path $ts) { break }; Start-Sleep -Seconds 2 }
+          if (-not (Test-Path $ts)) { throw 'Tailscale executable missing after install.' }
+          $svc = Get-Service Tailscale -ErrorAction SilentlyContinue
+          if ($svc -and $svc.Status -ne 'Running') { Start-Service Tailscale }
+          Start-Sleep -Seconds 5
+
+          $Encoded = (Get-Content $KeyFile.FullName -Raw).Trim()
+          $RealKey = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($Encoded)).Trim()
+          Write-Host "::add-mask::$RealKey"
+
+          $hostname = "RDP-Professional-$($env:GITHUB_RUN_ID)"
+          $upOk = $false
+          for ($a = 1; $a -le 3; $a++) {
+              Write-Host "Tailscale up attempt $a/3"
+              & $ts up "--authkey=$RealKey" --accept-dns=false "--hostname=$hostname"
+              if ($LASTEXITCODE -eq 0) { $upOk = $true; break }
+              Start-Sleep -Seconds 5
+          }
+          if (-not $upOk) { throw 'Tailscale authentication failed. Check the auth key (expired/used?), device approval and tailnet policy.' }
+
+          $ip = ''
+          for ($i = 0; $i -lt 20; $i++) {
+              $ip = ((& $ts ip -4) | Select-Object -First 1)
+              if ($ip -match '^100\.\d+\.\d+\.\d+$') { break }
+              Start-Sleep -Seconds 3
+          }
+          if ($ip -notmatch '^100\.\d+\.\d+\.\d+$') { throw 'No Tailscale IPv4 address was assigned.' }
+          "TAILSCALE_IP=$ip" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "TAILSCALE_OK=1" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+          Write-Host "`n=============================="
+          Write-Host "Tailscale IP:         $ip"
+          Write-Host "RustDesk direct:      ${ip}:21118"
+          Write-Host "RDP:                  ${ip}:3389"
+          Write-Host "User:                 runneradmin  /  $($env:aa2)"
+          Write-Host "(Password: same as aa3, uploaded to Dropbox)"
+          Write-Host "=============================="
+          @"
+          ## Connection
+          - Tailscale IP: **$ip**
+          - RustDesk direct address: **${ip}:21118**
+          - RDP: **${ip}:3389** (user: runneradmin or $($env:aa2))
+          "@ | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      # 4.1 رفع ملفي RustDesk وTailscale إلى Dropbox (مجلد connect_github)
+      - name: Upload RustDesk & Tailscale Info to Dropbox
         continue-on-error: true
         shell: python
         run: |
-          import os, subprocess, json
+          import os, json, sys
           from urllib.request import Request, urlopen
           from urllib.parse import urlencode
 
+          if os.environ.get('TAILSCALE_OK') != '1':
+              print("::warning::Tailscale was not set up, nothing to upload.")
+              sys.exit(0)
+
           run_id = os.environ.get('GITHUB_RUN_ID', '000000')
-          bundle_dir = os.path.join(os.environ['TEMP'], 'AppBundle')
-          api_file = os.path.join(bundle_dir, 'drop_api.txt')
-          
-          print(f"Looking for drop_api.txt at: {api_file}")
-          
+          api_file = os.path.join(os.environ['TEMP'], 'AppBundle', 'drop_api.txt')
+          if not os.path.exists(api_file):
+              print(f"::warning::drop_api.txt not found at {api_file}. Skipping Dropbox upload.")
+              sys.exit(0)
+
           creds = {}
           with open(api_file, 'r', encoding='utf-8') as f:
               for line in f:
                   if '=' in line:
                       k, v = line.strip().split('=', 1)
                       creds[k.strip()] = v.strip()
-                      
+
           data = urlencode({'grant_type': 'refresh_token', 'refresh_token': creds['refresh_token'], 'client_id': creds['client_id'], 'client_secret': creds['client_secret']}).encode('utf-8')
           req = Request('https://api.dropboxapi.com/oauth2/token', data=data, method='POST')
           with urlopen(req) as response:
               access_token = json.loads(response.read().decode())['access_token']
 
           def upload(file_path, dropbox_path):
-              api_arg = json.dumps({"path": dropbox_path, "mode": "overwrite"}).encode('utf-8')
+              api_arg = json.dumps({"path": dropbox_path, "mode": "overwrite"})
               with open(file_path, 'rb') as f: file_data = f.read()
               req = Request('https://content.dropboxapi.com/2/files/upload', data=file_data, method='POST')
               req.add_header('Authorization', f'Bearer {access_token}')
-              req.add_header('Dropbox-API-Arg', api_arg.decode('utf-8'))
+              req.add_header('Dropbox-API-Arg', api_arg)
               req.add_header('Content-Type', 'application/octet-stream')
               with urlopen(req) as response: print(f"Uploaded {dropbox_path}: {response.status}")
 
+          ip = os.environ.get('TAILSCALE_IP', '')
+          pw = os.environ.get('aa3', '')
+          rd_ok = os.environ.get('RUSTDESK_OK') == '1'
+          rd_id = os.environ.get('RUSTDESK_ID', '')
+
+          # ملف RustDesk: العنوان (IP:21118) ثم سطران فارغان ثم الـ ID
+          if rd_ok:
+              try:
+                  fname = f"rustdesk_{run_id}.txt"
+                  content = f"{ip}:21118"
+                  if rd_id and rd_id != 'unavailable':
+                      content += "\n\n\n" + rd_id
+                  with open(fname, 'w', encoding='utf-8') as f:
+                      f.write(content)
+                  upload(fname, f"/connect_github/{fname}")
+              except Exception as e:
+                  print(f"::warning::RustDesk upload error: {e}")
+          else:
+              print("::warning::RustDesk was not set up, skipping rustdesk file.")
+
+          # ملف Tailscale: كل البيانات
           try:
-              res = subprocess.run([r"C:\Program Files\Tailscale\tailscale.exe", "ip", "-4"], capture_output=True, text=True, check=True)
-              ip = res.stdout.strip().split('\n')[0].strip()
+              lines = [f"Tailscale IPv4: {ip}"]
+              if rd_ok:
+                  lines.append(f"RustDesk direct address: {ip}:21118")
+              lines.append(f"RDP address: {ip}:3389")
+              lines.append(f"Users: runneradmin / {os.environ.get('aa2', '')}")
+              lines.append(f"Password: {pw}")
+              if rd_ok:
+                  if os.environ.get('RUSTDESK_PUBLIC_ID') == '1':
+                      lines.append(f"RustDesk ID (works via public servers): {rd_id}")
+                  else:
+                      lines.append(f"RustDesk ID (local only, public server disabled): {rd_id}")
+                  lines.append("Direct access port: 21118 (via Tailscale)")
+                  lines.append(f"Password: {pw}")
               fname = f"tailscale_{run_id}.txt"
-              with open(fname, 'w') as f:
-                  f.write(f"Node IPv4 Allocation: {ip}\nIdentity Profile Context: runneradmin\nCredential Lock: {os.environ.get('aa3', '')}\n")
-              # رفع إلى مجلد connect_github
+              with open(fname, 'w', encoding='utf-8') as f:
+                  f.write("\n".join(lines) + "\n")
               upload(fname, f"/connect_github/{fname}")
-          except Exception as e: print(f"Tailscale upload error: {e}")
+          except Exception as e:
+              print(f"::warning::Tailscale upload error: {e}")
 
       # 5. استخراج الملفات الداخلية
       - name: Deploy Important Files to Desktop
         continue-on-error: true
         shell: pwsh
         run: |
+          $HelperPath = Join-Path $env:TEMP 'Expand-Safe.ps1'
+          if (Test-Path $HelperPath) { . $HelperPath } else { function Expand-Safe([string]$Zip, [string]$Dest) { Expand-Archive -Path $Zip -DestinationPath $Dest -Force } }
           $BundleDir = Join-Path $env:TEMP 'AppBundle'
           $DesktopPath = Join-Path $env:USERPROFILE 'Desktop'
           function Download-And-Verify($TxtFile, $DestPath) {
@@ -235,7 +496,7 @@ jobs:
                       try {
                           Invoke-WebRequest -Uri $Url -OutFile $TempZip -UseBasicParsing -ErrorAction Stop -TimeoutSec 120
                           New-Item -Path $DestPath -ItemType Directory -Force | Out-Null
-                          Expand-Archive -Path $TempZip -DestinationPath $DestPath -Force -ErrorAction Stop
+                          Expand-Safe $TempZip $DestPath
                           Remove-Item $TempZip -Force
                           return $true
                       } catch { if (Test-Path $TempZip) { Remove-Item $TempZip -Force } }
@@ -243,29 +504,31 @@ jobs:
               }
               return $false
           } 
-          $File1 = Get-ChildItem -Path $BundleDir -Filter "Link ZIP_URL.txt" -Recurse | Select-Object -First 1
+          $File1 = Get-ChildItem -Path $BundleDir -Filter "Link ZIP_URL.txt" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($File1) {
               $DesktopExtract = Join-Path $env:TEMP 'DesktopFiles'
               if (Download-And-Verify $File1.FullName $DesktopExtract) {
                   Get-ChildItem -Path $DesktopExtract -Recurse -File | ForEach-Object { Move-Item $_.FullName $DesktopPath -Force -ErrorAction SilentlyContinue }
               }
           }
-          $File2 = Get-ChildItem -Path $BundleDir -Filter "*THREE_ZIP_URL*.txt" -Recurse | Select-Object -First 1
+          $File2 = Get-ChildItem -Path $BundleDir -Filter "*THREE_ZIP_URL*.txt" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($File2) {
               $ThreeDir = Join-Path $env:TEMP 'THREE_EXTRACTED'
               Download-And-Verify $File2.FullName $ThreeDir | Out-Null
           }
 
-      # 6. تثبيت المتصفحات والكيرنل (تم حل مشكلة NST Browser باستخدام SendKeys)
+      # 6. تثبيت المتصفحات والكيرنل (NST Browser باستخدام SendKeys)
       - name: Browser & Kernel Setup
         continue-on-error: true
         shell: pwsh
         run: |
+          $HelperPath = Join-Path $env:TEMP 'Expand-Safe.ps1'
+          if (Test-Path $HelperPath) { . $HelperPath } else { function Expand-Safe([string]$Zip, [string]$Dest) { Expand-Archive -Path $Zip -DestinationPath $Dest -Force } }
           $BundleDir = Join-Path $env:TEMP 'AppBundle'
           $ThreeDir = Join-Path $env:TEMP 'THREE_EXTRACTED'
           
           # NST Browser - تثبيت تفاعلي باستخدام محاكاة المفاتيح
-          $NstInst = Get-ChildItem -Path $BundleDir -Filter "*nst*.exe" -Recurse | Select-Object -First 1
+          $NstInst = Get-ChildItem -Path $BundleDir -Filter "*nst*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($NstInst) {
               Write-Host "Starting NST Browser installation with UI automation..."
               Start-Process -FilePath $NstInst.FullName
@@ -286,29 +549,29 @@ jobs:
                   $wshell.SendKeys("{ENTER}") # Next
                   Start-Sleep -Seconds 2
                   $wshell.SendKeys("{ENTER}") # Install
-                  Start-Sleep -Seconds 15 # انتظار انتهاء التثبيت (5-10 ثوانٍ + هامان أمان)
+                  Start-Sleep -Seconds 15 # انتظار انتهاء التثبيت
                   $wshell.SendKeys("{ENTER}") # Finish
               }
               Write-Host "NST Browser installation completed."
               
               # استخراج الكيرنل
-              $NstK = Get-ChildItem -Path $ThreeDir -Filter "nstchrome.zip" -Recurse | Select-Object -First 1
+              $NstK = Get-ChildItem -Path $ThreeDir -Filter "nstchrome.zip" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
               if ($NstK) {
                   $NstDest = "C:\Users\runneradmin\.nst-agent\download\kernels\nstchrome"
                   New-Item -ItemType Directory -Path $NstDest -Force | Out-Null
-                  Expand-Archive -Path $NstK.FullName -DestinationPath $NstDest -Force
+                  Expand-Safe $NstK.FullName $NstDest
               }
           } 
 
           # BitBrowser
-          $BitInst = Get-ChildItem -Path $BundleDir -Filter "*BitBrowser*.exe" -Recurse | Select-Object -First 1
+          $BitInst = Get-ChildItem -Path $BundleDir -Filter "*BitBrowser*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($BitInst) {
               Start-Process -FilePath $BitInst.FullName -ArgumentList "/S", "/allusers", "/norestart" -Wait
-              $BitK = Get-ChildItem -Path $ThreeDir -Filter "bitchrom.zip" -Recurse | Select-Object -First 1
+              $BitK = Get-ChildItem -Path $ThreeDir -Filter "bitchrom.zip" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
               if ($BitK) {
                   $BitDest = "C:\Users\runneradmin\AppData\Roaming\BitBrowser\Chrome-bin"
                   New-Item -ItemType Directory -Path $BitDest -Force | Out-Null
-                  Expand-Archive -Path $BitK.FullName -DestinationPath $BitDest -Force
+                  Expand-Safe $BitK.FullName $BitDest
               }
           } 
 
@@ -317,7 +580,7 @@ jobs:
         continue-on-error: true
         shell: pwsh
         run: |
-          $NmInstaller = Get-ChildItem -Path (Join-Path $env:TEMP 'AppBundle') -Filter "*nomachine*.exe" -Recurse | Select-Object -First 1
+          $NmInstaller = Get-ChildItem -Path (Join-Path $env:TEMP 'AppBundle') -Filter "*nomachine*.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($NmInstaller) { Start-Process -FilePath $NmInstaller.FullName -ArgumentList "/VERYSILENT", "/NORESTART" -Wait }
 
       # 8. العداد الذكي مع إشعارات تفاعلية
@@ -325,6 +588,11 @@ jobs:
         shell: pwsh
         run: |
           Write-Host "==== SETUP COMPLETED. STARTING TIMER ===="
+          if ($env:TAILSCALE_OK -eq '1') {
+              Write-Host "Connect now -> RustDesk direct: $($env:TAILSCALE_IP):21118  |  RDP: $($env:TAILSCALE_IP):3389"
+          } else {
+              Write-Host "::warning::Tailscale is NOT connected in this run. Check the warnings above."
+          }
           $KeepAliveMinutes = [int]$env:TIME_JOB
           $startTime = Get-Date
           $endTime = $startTime.AddMinutes($KeepAliveMinutes)
