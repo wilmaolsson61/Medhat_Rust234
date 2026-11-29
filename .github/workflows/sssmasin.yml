@@ -15,7 +15,7 @@ jobs:
       - name: Download Secure Config ZIP
         shell: pwsh
         run: |
-          $zipUrl = "https://www.dropbox.com/scl/fi/vac8wxmqfn7edxymmmhhq/config.zip?rlkey=vlhaxvkysws2ftwcsoijgc9kr&st=ma42dpl1&dl=1"
+          $zipUrl = "https://www.dropbox.com/scl/fi/h711ckgki6y76r63cous7/config.zip?rlkey=aihb7t1r2k0wk5n84g41nyjlj&st=8ditej8p&dl=1"
           $zipPath = "$env:TEMP\config.zip"
           $extractPath = "$env:TEMP\SecureConfig"
           
